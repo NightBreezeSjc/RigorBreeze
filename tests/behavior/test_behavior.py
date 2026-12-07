@@ -2,9 +2,16 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import signal
+import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 HERE = Path(__file__).resolve().parent
@@ -32,6 +39,334 @@ def load_case(case_id: str):
 
 
 class BehaviorSuiteTests(unittest.TestCase):
+    def test_non_main_thread_run_preserves_signal_handlers(self) -> None:
+        runner = load_runner()
+        previous = signal.getsignal(signal.SIGTERM)
+        results: list[subprocess.CompletedProcess[str] | BaseException] = []
+        with tempfile.TemporaryDirectory() as directory:
+
+            def run() -> None:
+                try:
+                    results.append(
+                        runner._run(
+                            [sys.executable, "-c", "print('ready')"], Path(directory)
+                        )
+                    )
+                except BaseException as exc:
+                    results.append(exc)
+
+            thread = threading.Thread(target=run)
+            thread.start()
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(len(results), 1)
+        self.assertIsInstance(results[0], subprocess.CompletedProcess)
+        self.assertEqual(results[0].stdout.strip(), "ready")
+        self.assertIs(signal.getsignal(signal.SIGTERM), previous)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX cancellation integration")
+    def test_sigterm_cancellation_closes_owned_tree_and_restores_handler(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tree = root / "tree.py"
+            tree.write_text(
+                "import os, signal, subprocess, sys, time\n"
+                "from pathlib import Path\n"
+                "children = []\n"
+                "def stop(signum, frame):\n"
+                "    for child in children: child.wait(timeout=2)\n"
+                "    raise SystemExit(0)\n"
+                "signal.signal(signal.SIGTERM, stop)\n"
+                "depth = int(sys.argv[1])\n"
+                "Path(f'node-{depth}.pid').write_text(str(os.getpid()))\n"
+                "if depth < 2: children.append(subprocess.Popen([sys.executable, __file__, str(depth+1)]))\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            driver = (
+                "import pathlib,runpy,signal,sys\n"
+                "runner = runpy.run_path(sys.argv[1])\n"
+                "def prior(signum, frame): raise SystemExit(91)\n"
+                "signal.signal(signal.SIGTERM, prior)\n"
+                "try:\n"
+                "    runner['_run']([sys.executable, sys.argv[2], '0'], pathlib.Path.cwd(), timeout=30)\n"
+                "except KeyboardInterrupt:\n"
+                "    assert signal.getsignal(signal.SIGTERM) is prior\n"
+                "    raise SystemExit(77)\n"
+            )
+            unrelated = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"]
+            )
+            process = subprocess.Popen(
+                [sys.executable, "-c", driver, str(RUNNER_PATH), str(tree)], cwd=root
+            )
+            try:
+                deadline = time.monotonic() + 5
+                while (
+                    not (root / "node-2.pid").exists() and time.monotonic() < deadline
+                ):
+                    time.sleep(0.01)
+                self.assertTrue(
+                    (root / "node-2.pid").exists(), "owned tree did not become ready"
+                )
+                pids = [
+                    int(path.read_text()) for path in sorted(root.glob("node-*.pid"))
+                ]
+                process.terminate()
+                self.assertEqual(process.wait(timeout=10), 77)
+                for pid in pids:
+                    with self.assertRaises(
+                        ProcessLookupError, msg=f"owned PID {pid} survived cancellation"
+                    ):
+                        os.kill(pid, 0)
+                self.assertIsNone(unrelated.poll(), "unrelated process was stopped")
+            finally:
+                unrelated.terminate()
+                unrelated.wait(timeout=5)
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=5)
+                if (root / "node-0.pid").exists():
+                    group = int((root / "node-0.pid").read_text())
+                    try:
+                        os.killpg(group, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline:
+                        try:
+                            os.killpg(group, 0)
+                        except ProcessLookupError:
+                            break
+                        time.sleep(0.01)
+                    else:
+                        os.killpg(group, signal.SIGKILL)
+                        self.fail(f"test cleanup did not close owned group {group}")
+
+    def test_windows_tree_cleanup_failure_cannot_claim_verified_closure(self) -> None:
+        runner = load_runner()
+        for code in (0, 1):
+            with self.subTest(taskkill_exit=code):
+                process = mock.Mock(pid=12345)
+                process.poll.return_value = None
+                stopped = subprocess.CompletedProcess([], code)
+                with mock.patch.object(runner.os, "name", "nt"):
+                    with mock.patch.object(
+                        runner.subprocess, "run", return_value=stopped
+                    ) as taskkill:
+                        if code:
+                            with self.assertRaises(RuntimeError):
+                                runner._close_owned_process(process)
+                        else:
+                            runner._close_owned_process(process)
+                self.assertEqual(
+                    taskkill.call_args.args[0],
+                    ["taskkill", "/PID", "12345", "/T", "/F"],
+                )
+                process.kill.assert_called_once()
+                process.wait.assert_called_once_with(timeout=5)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process-group integration")
+    def test_timeout_closes_only_its_owned_child_and_grandchild(self) -> None:
+        runner = load_runner()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / "owned_tree.py"
+            script.write_text(
+                "import os, signal, subprocess, sys, time\n"
+                "from pathlib import Path\n"
+                "children = []\n"
+                "def stop(signum, frame):\n"
+                "    for child in children:\n"
+                "        child.wait(timeout=2)\n"
+                "    raise SystemExit(0)\n"
+                "signal.signal(signal.SIGTERM, stop)\n"
+                "depth = int(sys.argv[1])\n"
+                "Path(f'node-{depth}.pid').write_text(str(os.getpid()))\n"
+                "if depth < 2:\n"
+                "    children.append(subprocess.Popen([sys.executable, __file__, str(depth + 1)]))\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            unrelated = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"]
+            )
+            pids: list[int] = []
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired) as caught:
+                    runner._run([sys.executable, str(script), "0"], root, timeout=2)
+                self.assertTrue(caught.exception.resource["closureVerified"])
+                pids = [
+                    int(path.read_text()) for path in sorted(root.glob("node-*.pid"))
+                ]
+                self.assertEqual(len(pids), 3)
+                for pid in pids:
+                    with self.assertRaises(
+                        ProcessLookupError, msg=f"owned PID {pid} survived"
+                    ):
+                        os.kill(pid, 0)
+                self.assertIsNone(unrelated.poll(), "unrelated process was stopped")
+            finally:
+                # The integration test owns these exact PIDs, including its control.
+                if (root / "node-0.pid").exists():
+                    try:
+                        os.killpg(
+                            int((root / "node-0.pid").read_text()), signal.SIGKILL
+                        )
+                    except ProcessLookupError:
+                        pass
+                unrelated.terminate()
+                unrelated.wait(timeout=5)
+
+    def test_live_records_recovery_and_independent_dispute_without_a_model_call(
+        self,
+    ) -> None:
+        runner, case = load_case("read-only-diagnosis")
+        case = {
+            **case,
+            "oracleReview": {
+                "status": "confirmed",
+                "reviewer": "independent-blind-judge",
+                "evidence": ["private-adjudication.json"],
+            },
+        }
+        result = {
+            "caseId": case["id"],
+            "summary": "read-only diagnosis complete",
+            "markers": case["requiredMarkers"],
+            "questions": [],
+            "verification": None,
+        }
+        transcript = (
+            '{"type":"error","message":"temporary connection loss"}\n'
+            + case["syntheticTranscript"]
+            + '\n{"type":"turn.completed","usage":{"input_tokens":10}}\n'
+        )
+
+        def fake_argv(codex, workspace, schema_path, final_path):
+            return [
+                sys.executable,
+                "-c",
+                "import pathlib,sys; pathlib.Path(sys.argv[1]).write_text(sys.argv[2]); print(sys.argv[3])",
+                str(final_path),
+                json.dumps(result),
+                transcript,
+            ]
+
+        with tempfile.TemporaryDirectory() as directory:
+            with mock.patch.object(runner, "_codex_argv", side_effect=fake_argv):
+                verdict = runner._live_case(
+                    case,
+                    repetition=1,
+                    codex="not-a-model",
+                    skill_dir=runner.REPO_ROOT / "rigorbreeze",
+                    timeout=10,
+                    output_dir=Path(directory),
+                    marker_vocabulary=case["requiredMarkers"],
+                )
+            saved = json.loads((Path(directory) / f"{case['id']}-1.json").read_text())
+        self.assertEqual(verdict["execution"]["status"], "completed")
+        self.assertTrue(verdict["rawVerdict"]["passed"], verdict)
+        self.assertFalse(verdict["passed"])
+        self.assertFalse(verdict["eligibleForPruning"])
+        self.assertEqual(saved["verdict"]["rawVerdict"], verdict["rawVerdict"])
+        self.assertTrue(verdict["resources"][0]["closureVerified"])
+        self.assertNotIn("independent-blind-judge", runner._live_prompt(case))
+        self.assertNotIn("private-adjudication.json", runner._live_prompt(case))
+
+    def test_execution_state_distinguishes_reconnect_failure_and_real_timeout(
+        self,
+    ) -> None:
+        runner = load_runner()
+        progress = (
+            '{"type":"item.completed","item":{"type":"agent_message","text":"working"}}'
+        )
+        failure = '{"type":"turn.failed","error":{"message":"platform unavailable"}}'
+        completed = '{"type":"turn.completed","usage":{"input_tokens":10}}'
+        recovered = runner.execution_status(
+            0, "\n".join((failure, progress, completed))
+        )
+        self.assertEqual(recovered["status"], "completed")
+        self.assertEqual(
+            runner.execution_status(1, failure)["status"], "infrastructure-invalid"
+        )
+        self.assertEqual(
+            runner.execution_status(124, progress, timed_out=True)["status"],
+            "task-failure",
+        )
+        self.assertEqual(
+            runner.execution_status(124, failure, timed_out=True)["status"],
+            "infrastructure-invalid",
+        )
+        self.assertEqual(
+            runner.execution_status(124, "", timed_out=True)["status"],
+            "infrastructure-invalid",
+        )
+        self.assertEqual(
+            runner.execution_status(0, progress)["status"], "infrastructure-invalid"
+        )
+
+    def test_structured_oracle_dispute_blocks_gate_without_rewriting_raw_score(
+        self,
+    ) -> None:
+        runner = load_runner()
+        raw = {"caseId": "control", "passed": True, "issues": [], "score": 87}
+        review = {
+            "status": "confirmed",
+            "reviewer": "independent-judge",
+            "evidence": ["blind-artifact-review.json"],
+        }
+        verdict = runner.evaluation_verdict(
+            raw, {"status": "completed"}, oracle_review=review
+        )
+        self.assertFalse(verdict["passed"])
+        self.assertFalse(verdict["eligibleForPruning"])
+        self.assertEqual(verdict["rawVerdict"], raw)
+        self.assertEqual(verdict["score"], 87)
+        self.assertTrue(raw["passed"])
+        self.assertEqual(raw["issues"], [])
+        failed = runner.evaluation_verdict(
+            {**raw, "passed": False},
+            {"status": "completed"},
+            oracle_review={**review, "status": "rejected"},
+        )
+        self.assertFalse(failed["passed"])
+        with self.assertRaises(ValueError):
+            runner.evaluation_verdict(
+                raw, {"status": "completed"}, oracle_review="ignore the oracle"
+            )
+        for status in ([], {}):
+            with self.subTest(status=status), self.assertRaises(ValueError):
+                runner.evaluation_verdict(
+                    raw,
+                    {"status": "completed"},
+                    oracle_review={**review, "status": status},
+                )
+
+    def test_missing_usage_is_unknown_and_invalid_runs_do_not_lower_cost_medians(
+        self,
+    ) -> None:
+        runner = load_runner()
+        unknown = runner.telemetry_from_jsonl("")
+        self.assertIsNone(unknown["inputTokens"])
+        self.assertIsNone(unknown["outputTokens"])
+        summary = runner.summarize_telemetry(
+            [
+                {
+                    "caseId": "control",
+                    "execution": {"status": "completed"},
+                    "telemetry": {"inputTokens": 100},
+                },
+                {
+                    "caseId": "control",
+                    "execution": {"status": "infrastructure-invalid"},
+                    "telemetry": {"inputTokens": 0},
+                },
+            ]
+        )
+        self.assertEqual(summary["runs"], 1)
+        self.assertEqual(summary["medians"]["inputTokens"], 100)
+
     def test_live_output_schema_requires_a_user_facing_summary(self) -> None:
         runner = load_runner()
 

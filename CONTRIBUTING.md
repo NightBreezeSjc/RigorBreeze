@@ -44,7 +44,7 @@ python3 -B tests/behavior/run.py validate
 python3 -B -m unittest discover -s tests/behavior -v
 ```
 
-For a Public Preview minor candidate, run every affected Live scenario twice with a locally installed Codex after the complete deterministic suite passes. Do not rerun unchanged Live cases merely because the version changed. Run the complete 30×2 Live matrix only for a v1.0 RC or a broad change to global risk routing, Git authority, migration, or release governance. This is an explicit maintainer action; ordinary commits, configured `full`, and CI never invoke it:
+For a Public Preview minor candidate, run every affected Live scenario twice with a locally installed Codex after the complete deterministic suite passes. Do not rerun unchanged Live cases merely because the version changed. Run the complete Live matrix with two repetitions per configured scenario only for a v1.0 RC or a broad change to global risk routing, Git authority, migration, or release governance. This is an explicit maintainer action; ordinary commits, configured `full`, and CI never invoke it:
 
 ```bash
 python3 -B tests/behavior/run.py run --version 0.25.0 --case source-material-before-scope --repetitions 2

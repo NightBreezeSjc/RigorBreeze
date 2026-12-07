@@ -10,6 +10,7 @@ The project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). 
 
 ### Changed
 
+- Keep the generated project entry and repository entry synchronized with a compact canonical-Skill lookup; preserve user text and managed markers without repeating the full workflow.
 - Keep exact reuse of an approved visual style on the Direct lane with focused render/shared-isolation proof; final reports now separate product, test, and workflow changes and reference one compact evidence index instead of duplicating private machine records.
 - Require workflow-friction reports to name the executing/installed Runner versions and distinguish core behavior from project adapters, environment, and executor choices.
 - Keep RigorBreeze-maintainer task contracts, evidence, and archives local to the source checkout; public release proof now stays in commits, the changelog, regression tests, and CI without changing initialized projects' evidence behavior.
@@ -19,6 +20,9 @@ The project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html). 
 
 ### Fixed
 
+- Preserve writer detection across equivalent dot and separator spellings; lock path containment, target deduplication, and verification-input freshness with public-CLI regressions.
+- Keep incomplete usage unknown, separate unavailable evaluation runs from task failures, and block conclusions under independent oracle review while retaining the raw verdict.
+- Close owned evaluation process groups on timeout and cancellation instead of leaving temporary descendants behind; resource receipts state the verified platform scope.
 - Exclude Git-ignored generated files from project fingerprints while preserving invalidation for tracked and non-ignored source, test, configuration, dependency, and migration changes.
 - Freeze current-worktree tasks against the configured sequential integration branch and its resolved Git SHA; fail before writing task records when that baseline is missing.
 - Use a side-effect-free native Windows process query for worktree ownership checks instead of the POSIX-only `os.kill(pid, 0)` probe.

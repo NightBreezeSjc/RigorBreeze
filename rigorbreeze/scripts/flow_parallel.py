@@ -1467,8 +1467,8 @@ def aggregate(root: Path) -> dict[str, Any]:
 
 
 def patterns_overlap(left: str, right: str) -> bool:
-    a = left.strip("/")
-    b = right.strip("/")
+    a = "/".join(part for part in left.split("/") if part not in {"", "."})
+    b = "/".join(part for part in right.split("/") if part not in {"", "."})
     if not a or not b:
         return True
     wildcard = any(char in a + b for char in "*?[")
