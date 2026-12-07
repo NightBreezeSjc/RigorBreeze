@@ -326,9 +326,9 @@ AI 可以整理证据，但不能自行给出安全例外、法律判断或生�
 
 ## 6. 人工判断
 
-机器事实保存在 `spec/evidence/<TASK-ID>.json`：批准基线、RED、检查、耗时、失效、报告、文件摘要、Git SHA、制品和验收。
+机器事实按当前 records 配置保存，通过 `status --json` 的 `records` 投影定位：批准基线、RED、检查、耗时、失效、报告、文件摘要、Git SHA、制品和验收。
 
-L1/L2/Emergency 归档前，Codex 展示预填的 `retro --json` 摘要。只询问开发者：
+需要人工复盘的任务归档前，Codex 展示预填的 `retro --json` 摘要。只询问开发者：
 
 1. 如有返工，主要原因是什么；
 2. 是否存在不合理阻断、绕过或 `nextAction`；

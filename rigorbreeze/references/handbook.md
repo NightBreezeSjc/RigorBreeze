@@ -361,9 +361,9 @@ Temporary or synthetic credentials can prove that a project builds. They cannot 
 
 ## 6. Human decisions
 
-Machine facts stay in `spec/evidence/<TASK-ID>.json`: approval baseline, RED, checks, duration, invalidation, reports, file digests, Git SHA, artifacts, and acceptance.
+Machine facts stay in the configured evidence file located through the `status --json` `records` projection: approval baseline, RED, checks, duration, invalidation, reports, file digests, Git SHA, artifacts, and acceptance.
 
-Before L1/L2/Emergency archive, Codex displays the prefilled `retro --json` summary. Ask the developer only:
+When human retrospective is required before archive, Codex displays the prefilled `retro --json` summary. Ask the developer only:
 
 1. What primarily caused rework, if any?
 2. Was any block, bypass, or `nextAction` unreasonable?

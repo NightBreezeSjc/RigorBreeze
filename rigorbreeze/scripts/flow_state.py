@@ -669,21 +669,11 @@ def agents_block() -> str:
     return f"""{AGENTS_START}
 ## RigorBreeze
 
-Before writes/after compaction invoke `$rigorbreeze`. Resolve the owning worktree, then run `status --json --path <target>` with a repository-relative or in-root absolute target. After one corrected root/path retry, unresolved status stops writes. `status --all --compact --json` is bounded handoff, never write authority. Require real base, approval, and claim.
+Before writes/after compaction invoke `$rigorbreeze`; read its canonical `SKILL.md` for risk lanes, approval, isolation, evidence and delivery gates. Resolve the owning worktree; run `status --json --path <target>` with a repository-relative or in-root absolute target. After one corrected root/path retry, unresolved status stops writes. `status --all --compact --json` is bounded handoff, never write authority.
 
-Direct is taskless for one deterministic low-consequence result without writer/API/data/auth/permission/payment/lock/migration/dependency/production-config/external-state/release impact. Use focused proof, no full; otherwise L1/L2. Missing high-risk state needs restoration/Emergency; neither supplies product intent; stop writes.
+Preserve unrelated edits/services. Never weaken security, permission, data, migration, rollback, accessibility or compatibility. Git automation stays manual unless configured or explicitly authorized; never delete remote or uncertain state.
 
-Recover facts from requirements, code, tests, Git, and runtime. Agent-inferred options cannot add repositories or protected boundaries without outcome approval. Ask only outcome-changing intent. Use a decision frontier of three questions; a prototype answers one decision question, never acceptance. Distinguish current defect from desired result and map observable atoms to acceptance.
-
-Before approval, perform semantic self-review for placeholders, contradictions, oversized scope, and source/fallback ambiguity. Consequence selects gates; outcomes get task branches, `--worktree auto` requires a concurrent writer, and ordering gets a DAG. One worktree has one writer.
-
-Preflight tools/fixtures before observed RED. Keep code, saved/published config, credentials, entry, runtime, and provider UAT distinct. A read-only coverage matrix may span checks; each defect write reroutes Direct/L1/L2. Configured verification requires Doctor, mapped drive, evidence, Cleanup, and current SHA. Verify review feedback with deletion tests; three failed hypotheses trigger an architecture stop. Never weaken protected boundaries.
-
-Migration: from-schema preflight → migrate once → to-schema assertions; detect new objects and never replay completed migration.
-
-After UAT/runtime/follow-up, rerun status and scope before product writes; invalidate old proof or create a successor/handoff. AI cannot approve visual, security, legal, or production conclusions. External writes reconstruct current state and one safe action. Git automation stays manual unless authorized; never delete remote or uncertain state.
-
-Completion requires fresh verification from this turn with command, exit status, scope, and honest gaps. Keep records Git-private by default. Workflow defects become separate Skill tasks, never business-scope expansion.
+Completion requires fresh verification from this turn: command, exit status, scope and honest gaps. Close only task-owned temporary resources and verify their exit. Detailed workflow policy stays in the Skill and its on-demand references; do not duplicate it here.
 {AGENTS_END}"""
 
 

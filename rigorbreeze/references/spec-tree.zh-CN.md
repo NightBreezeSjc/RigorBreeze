@@ -123,7 +123,7 @@ accepted → release-ready → protected release gate
 
 每次 profile 结束后即在线压缩重复成功明细，不改变门禁事实。检查记录按 `(profile, checkId, taskDigest, projectFingerprint)` 分组，保留当前结果和最近一次有诊断价值的失败；可选 `checkRunSummary` 保存总次数、通过/失败数和累计耗时。profile 结果通过可选 `verificationSummary` 使用同样的“当前＋最近失败”规则。任务摘要或项目指纹变化会形成独立分组，绝不合并成当前证明。TDD 为每个验收 ID 保留当前 RED/GREEN 与最近一次被替代或失败链；验收、制品、迁移、发布、回滚、实践和演进候选不会被压缩删除。完成的 L1 可再按保留策略缩减；没有汇总字段的旧 evidence 继续有效。
 
-仓库继续版本化保存回归测试、一份精简任务合同及其精简 evidence。原始日志、生成报告、缓存和行为评估 transcript 保存在忽略目录、CI 制品或 Git 私有位置。可分发 Skill 压缩包排除维护者测试与缓存，但源码仓库不会删除它们。当前明确不建立第二套本地 evidence 仓库：在真实重复证据证明值得之前，它只会额外制造权威来源、迁移路径和清理策略。
+仓库继续版本化保存回归测试；任务合同及 evidence 按 records 配置保存，v5 默认使用 Git-common 私有记录，旧 tracked 配置保持兼容。原始日志、生成报告、缓存和行为评估 transcript 保存在忽略目录、CI 制品或 Git 私有位置。可分发 Skill 压缩包排除维护者测试与缓存，但源码仓库不会删除它们。当前明确不建立第二套本地 evidence 仓库：在真实重复证据证明值得之前，它只会额外制造权威来源、迁移路径和清理策略。
 
 schema v4 的稳定区段包括 `baseline`、`checkRuns`、`tddChain`、`artifacts`、`acceptance`、`release`、`automation`、`practice`、`red`、`verifications` 和表示 completed/abandoned/reconciled 结果的 `closure`。`release` 可保存经过校验的 `operation-plan` 与 `operation-result` 快照，`practice` 可保存去重机器事件。历史 evidence 中的 `automation` 记录继续可读，但新的外部动作结果只写入 Git 私有日志。实践确认只为负向流程信号设置 `evolutionCandidate`，直接从证据汇总候选，不建立额外日志。升级 schema v1/v2/v3 时不得删除 RED、验证、验收、发布、自动化或实践历史。
 

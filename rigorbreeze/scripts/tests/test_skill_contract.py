@@ -58,6 +58,25 @@ def current_tool_version() -> str:
     return match.group(1)
 
 
+def initialized_agents_policy() -> str:
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        subprocess.run(
+            [
+                sys.executable,
+                str(SKILL_DIR / "scripts" / "flow.py"),
+                "--root",
+                str(root),
+                "init",
+            ],
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            check=True,
+        )
+        return (root / "AGENTS.md").read_text(encoding="utf-8")
+
+
 class SkillContractTests(unittest.TestCase):
     def test_maintainer_task_records_stay_local_to_the_source_repository(self) -> None:
         ignore = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
@@ -403,12 +422,75 @@ class SkillContractTests(unittest.TestCase):
         english = (REPO_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
         chinese = (REPO_ROOT / "CONTRIBUTING.zh-CN.md").read_text(encoding="utf-8")
 
-        for text, phrases in (
-            (english, ("affected", "twice", "30×2", "v1.0 RC")),
-            (chinese, ("受影响", "两次", "30×2", "v1.0 RC")),
+        for text, start, phrases in (
+            (
+                english,
+                "For a Public Preview minor candidate,",
+                (
+                    "every affected Live scenario twice",
+                    "two repetitions per configured scenario",
+                    "only for a v1.0 RC or a broad change",
+                    "global risk routing, Git authority, migration, or release governance",
+                    "explicit maintainer action",
+                    "ordinary commits, configured `full`, and CI never invoke it",
+                ),
+            ),
+            (
+                chinese,
+                "Public Preview 小版本候选发布时，",
+                (
+                    "受影响的 Live 场景各运行两次",
+                    "所有配置场景各运行两次",
+                    "只用于 v1.0 RC",
+                    "广泛改动",
+                    "全局风险分流、Git 权限、迁移或发布治理",
+                    "明确手动触发",
+                    "普通提交、配置化 `full` 和 CI 都不会运行",
+                ),
+            ),
         ):
+            paragraphs = [
+                paragraph
+                for paragraph in text.split("\n\n")
+                if paragraph.startswith(start)
+            ]
+            self.assertEqual(len(paragraphs), 1)
             for phrase in phrases:
-                self.assertIn(phrase, text)
+                with self.subTest(policy=start, phrase=phrase):
+                    self.assertIn(phrase, paragraphs[0])
+
+    def test_public_preview_live_evaluation_stays_outside_ordinary_checks(self) -> None:
+        config = tomllib.loads(
+            (REPO_ROOT / "rigorbreeze.toml").read_text(encoding="utf-8")
+        )
+        checks = {check["id"]: check for check in config["checks"]}
+        for profile in ("affected", "full"):
+            for check_id in config["profiles"][profile]:
+                self.assertIn(check_id, checks)
+                command = checks[check_id]["command"]
+                for index, argument in enumerate(command):
+                    if argument.replace("\\", "/").endswith("tests/behavior/run.py"):
+                        with self.subTest(profile=profile, check=check_id):
+                            self.assertEqual(
+                                command[index + 1 : index + 2],
+                                ["validate"],
+                                "ordinary checks may only validate offline behavior contracts",
+                            )
+
+        workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(
+            encoding="utf-8"
+        )
+        # Inspect the current direct CLI declarations, including shell continuations.
+        # This is not a detector for arbitrary indirect wrappers or model calls.
+        commands = workflow.replace(chr(92) + "\n", "").replace("\\", "/")
+        subcommands = re.findall(
+            r"""tests/behavior/run\.py["']?\s+["']?([A-Za-z][A-Za-z0-9_-]*)""", commands
+        )
+        self.assertIn("validate", subcommands)
+        for subcommand in subcommands:
+            self.assertEqual(
+                subcommand, "validate", "CI must keep behavior evaluation offline"
+            )
 
     def test_distribution_archive_excludes_maintainer_tests_and_caches(self) -> None:
         config = tomllib.loads(
@@ -522,11 +604,7 @@ class SkillContractTests(unittest.TestCase):
 
     def test_skill_bounds_decisions_prototypes_and_abstractions(self) -> None:
         skill = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8").lower()
-        generated_policy = (
-            (SKILL_DIR / "scripts" / "flow_state.py")
-            .read_text(encoding="utf-8")
-            .lower()
-        )
+        generated_policy = initialized_agents_policy().lower()
 
         for phrase in (
             "decision frontier",
@@ -536,7 +614,7 @@ class SkillContractTests(unittest.TestCase):
         ):
             with self.subTest(phrase=phrase):
                 self.assertEqual(skill.count(phrase), 1)
-                self.assertIn(phrase, generated_policy)
+                self.assertNotIn(phrase, generated_policy)
 
     def test_skill_keeps_business_tasks_separate_and_reuses_sequential_worktrees(
         self,
@@ -610,9 +688,7 @@ class SkillContractTests(unittest.TestCase):
 
     def test_skill_encodes_behavior_reliability_rules_once(self) -> None:
         skill = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
-        generated_policy = (SKILL_DIR / "scripts" / "flow_state.py").read_text(
-            encoding="utf-8"
-        )
+        generated_policy = initialized_agents_policy().lower()
 
         required_skill_phrases = (
             "semantic self-review",
@@ -639,33 +715,29 @@ class SkillContractTests(unittest.TestCase):
             "observable atoms",
             "current defect",
             "desired result",
-            "fresh verification",
             "review feedback",
             "three failed hypotheses",
         ):
-            self.assertIn(phrase, generated_policy.lower())
+            self.assertNotIn(phrase, generated_policy)
+        self.assertIn("fresh verification", generated_policy)
 
     def test_skill_blocks_informal_high_risk_fallback_when_workflow_state_breaks(
         self,
     ) -> None:
         skill = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8").lower()
-        generated = (
-            (SKILL_DIR / "scripts" / "flow_state.py")
-            .read_text(encoding="utf-8")
-            .lower()
-        )
+        generated = initialized_agents_policy().lower()
 
         self.assertIn("informal task card", skill)
         self.assertIn("restore the authoritative record", skill)
         self.assertIn("explicit emergency", skill)
         self.assertIn("neither supplies missing product intent", skill)
-        self.assertIn("neither supplies product intent", generated)
+        self.assertIn("read its canonical `skill.md`", generated)
+        self.assertIn("approval", generated)
+        self.assertNotIn("neither supplies product intent", generated)
 
     def test_skill_separates_migration_schema_phases(self) -> None:
         skill = (SKILL_DIR / "SKILL.md").read_text(encoding="utf-8")
-        generated = (SKILL_DIR / "scripts" / "flow_state.py").read_text(
-            encoding="utf-8"
-        )
+        generated = initialized_agents_policy()
         handbook = (SKILL_DIR / "references" / "handbook.md").read_text(
             encoding="utf-8"
         )
@@ -679,7 +751,7 @@ class SkillContractTests(unittest.TestCase):
 
         for phrase in ("from-schema preflight", "migrate once", "to-schema assertions"):
             self.assertIn(phrase, skill)
-            self.assertIn(phrase, generated)
+            self.assertNotIn(phrase, generated)
             self.assertIn(phrase, handbook)
         self.assertIn("旧Schema预检", chinese)
         self.assertIn("迁移只执行一次", chinese)
@@ -898,31 +970,28 @@ class SkillContractTests(unittest.TestCase):
             )
 
     def test_initialized_agents_policy_stays_compact(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            subprocess.run(
-                [
-                    sys.executable,
-                    str(SKILL_DIR / "scripts" / "flow.py"),
-                    "--root",
-                    str(root),
-                    "init",
-                ],
-                text=True,
-                encoding="utf-8",
-                capture_output=True,
-                check=True,
-            )
-            agents = (root / "AGENTS.md").read_text(encoding="utf-8")
+        agents = initialized_agents_policy()
 
         self.assertLessEqual(
             len(agents.split()),
-            320,
+            150,
             "persistent project policy must route to the Skill instead of duplicating it",
         )
         self.assertIn("status --json", agents)
         self.assertIn("status --all --compact --json", agents)
         self.assertIn("fresh verification", agents)
+        for boundary in (
+            "$rigorbreeze",
+            "SKILL.md",
+            "owning worktree",
+            "status --json --path <target>",
+            "unresolved status stops writes",
+            "manual unless configured or explicitly authorized",
+            "security, permission, data, migration, rollback, accessibility",
+            "task-owned temporary resources",
+            "verify their exit",
+        ):
+            self.assertIn(boundary, agents)
 
     def test_installable_skill_has_no_project_specific_policy(self) -> None:
         text = "\n".join(

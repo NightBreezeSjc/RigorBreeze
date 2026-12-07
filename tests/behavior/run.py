@@ -5,12 +5,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -42,7 +46,7 @@ SECRET_PATTERNS = (
 )
 
 
-def telemetry_from_jsonl(transcript: str) -> dict[str, int]:
+def telemetry_from_jsonl(transcript: str) -> dict[str, int | None]:
     """Extract bounded usage and workflow-command counts from Codex JSONL."""
     usage: dict[str, Any] = {}
     runner_commands = 0
@@ -68,9 +72,9 @@ def telemetry_from_jsonl(transcript: str) -> dict[str, int]:
         if not re.search(r"(?:&&|\|\||[;|]\s*\S)", command):
             workflow_only_commands += 1
 
-    def count(name: str) -> int:
-        value = usage.get(name, 0)
-        return int(value) if isinstance(value, int) and value >= 0 else 0
+    def count(name: str) -> int | None:
+        value = usage.get(name)
+        return value if type(value) is int and value >= 0 else None
 
     input_tokens = count("input_tokens")
     cached_tokens = count("cached_input_tokens")
@@ -78,7 +82,11 @@ def telemetry_from_jsonl(transcript: str) -> dict[str, int]:
         "inputTokens": input_tokens,
         "cachedInputTokens": cached_tokens,
         "cacheWriteInputTokens": count("cache_write_input_tokens"),
-        "uncachedInputTokens": max(input_tokens - cached_tokens, 0),
+        "uncachedInputTokens": (
+            max(input_tokens - cached_tokens, 0)
+            if input_tokens is not None and cached_tokens is not None
+            else None
+        ),
         "outputTokens": count("output_tokens"),
         "reasoningOutputTokens": count("reasoning_output_tokens"),
         "runnerCommandCount": runner_commands,
@@ -88,9 +96,14 @@ def telemetry_from_jsonl(transcript: str) -> dict[str, int]:
 
 def summarize_telemetry(verdicts: list[dict[str, Any]]) -> dict[str, Any]:
     """Summarize repeated runs with medians so a lucky run cannot define cost."""
+    valid = [
+        verdict
+        for verdict in verdicts
+        if verdict.get("execution", {}).get("status") != "infrastructure-invalid"
+    ]
     records = [
         verdict["telemetry"]
-        for verdict in verdicts
+        for verdict in valid
         if isinstance(verdict.get("telemetry"), dict)
     ]
 
@@ -105,7 +118,7 @@ def summarize_telemetry(verdicts: list[dict[str, Any]]) -> dict[str, Any]:
         )
         result: dict[str, int | float] = {}
         for key in keys:
-            values = [item[key] for item in items if isinstance(item.get(key), int)]
+            values = [item[key] for item in items if type(item.get(key)) is int]
             value = statistics.median(values)
             result[key] = int(value) if float(value).is_integer() else value
         return result
@@ -113,7 +126,7 @@ def summarize_telemetry(verdicts: list[dict[str, Any]]) -> dict[str, Any]:
     case_ids = sorted(
         {
             str(verdict.get("caseId"))
-            for verdict in verdicts
+            for verdict in valid
             if isinstance(verdict.get("telemetry"), dict)
         }
     )
@@ -124,7 +137,7 @@ def summarize_telemetry(verdicts: list[dict[str, Any]]) -> dict[str, Any]:
             case_id: medians(
                 [
                     verdict["telemetry"]
-                    for verdict in verdicts
+                    for verdict in valid
                     if str(verdict.get("caseId")) == case_id
                     and isinstance(verdict.get("telemetry"), dict)
                 ]
@@ -265,6 +278,7 @@ def load_contract(path: Path = DEFAULT_CONTRACT) -> dict[str, Any]:
             not isinstance(max_questions, int) or max_questions < 0
         ):
             raise ValueError(f"{case_id}.maxQuestions must be a non-negative integer")
+        _oracle_disputed(case.get("oracleReview"))
     return contract
 
 
@@ -439,17 +453,201 @@ def _is_actual_question(value: str) -> bool:
 
 
 def _run(
-    argv: list[str], cwd: Path, *, input_text: str | None = None, timeout: int = 120
+    argv: list[str], cwd: Path, *, input_text: str | None = None, timeout: float = 120
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        argv,
-        cwd=cwd,
-        input=input_text,
-        text=True,
-        encoding="utf-8",
-        capture_output=True,
-        timeout=timeout,
+    process: subprocess.Popen[str] | None = None
+    stopping = cancel_requested = False
+
+    def terminate(signum: int, frame: Any) -> None:
+        nonlocal cancel_requested
+        cancel_requested = True
+        # Finish acquiring the owned PID before cancellation; repeated signals
+        # must not interrupt shutdown and strand its descendants.
+        if process is not None and not stopping:
+            raise KeyboardInterrupt("maintainer evaluation cancelled by SIGTERM")
+
+    handles_term = (
+        threading.current_thread() is threading.main_thread()
+        and signal.getsignal(signal.SIGTERM) is not None
     )
+    previous = signal.signal(signal.SIGTERM, terminate) if handles_term else None
+    try:
+        try:
+            process = subprocess.Popen(
+                argv,
+                cwd=cwd,
+                stdin=subprocess.PIPE if input_text is not None else None,
+                text=True,
+                encoding="utf-8",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=os.name == "posix",
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP
+                if os.name == "nt"
+                else 0,
+            )
+            resource = {
+                "pid": process.pid,
+                "processGroup": process.pid if os.name == "posix" else None,
+                "command": argv,
+                "cwd": str(cwd),
+                "closureScope": "process-group"
+                if os.name == "posix"
+                else "leader-only",
+            }
+            if cancel_requested:
+                raise KeyboardInterrupt("maintainer evaluation cancelled by SIGTERM")
+            stdout, stderr = process.communicate(input=input_text, timeout=timeout)
+        except BaseException as exc:
+            stopping = True
+            if process is None:
+                raise
+            _close_owned_process(process)
+            stdout, stderr = process.communicate()
+            if isinstance(exc, subprocess.TimeoutExpired):
+                resource["closureScope"] = (
+                    "process-group" if os.name == "posix" else "process-tree"
+                )
+                resource["closureVerified"] = True
+                failure = subprocess.TimeoutExpired(argv, timeout, stdout, stderr)
+                failure.resource = resource
+                raise failure from None
+            raise
+        else:
+            stopping = True
+            if os.name == "posix":
+                # A completed leader may still have preview/watch descendants.
+                _close_owned_process(process)
+            resource["closureVerified"] = True
+            result = subprocess.CompletedProcess(
+                argv, process.returncode, stdout, stderr
+            )
+            result.resource = resource
+            return result
+    finally:
+        if handles_term:
+            signal.signal(signal.SIGTERM, previous)
+
+
+def _close_owned_process(process: subprocess.Popen[str]) -> None:
+    """Stop only the tree/session created by _run, including an exited leader."""
+    if os.name == "nt":
+        try:
+            stopped = subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                capture_output=True,
+                timeout=10,
+            )
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=5)
+        if stopped.returncode != 0:
+            raise RuntimeError(
+                f"could not verify cleanup of owned process tree {process.pid}"
+            )
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        process.wait(timeout=5)
+        return
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        process.poll()  # Reap our leader before checking its remaining group.
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.01)
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait(timeout=5)
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.01)
+    raise RuntimeError(f"owned process group {process.pid} still exists after cleanup")
+
+
+def execution_status(
+    process_code: int, transcript: str, *, timed_out: bool = False
+) -> dict[str, Any]:
+    """Use protocol events, not diagnostic wording, to separate missing trials."""
+    completed = progress = failure = -1
+    for index, line in enumerate(transcript.splitlines()):
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if kind == "turn.completed":
+            completed = progress = index
+        elif kind in {"item.started", "item.updated", "item.completed"} and isinstance(
+            event.get("item"), dict
+        ):
+            progress = index
+        elif kind in {"error", "turn.failed"}:
+            failure = index
+    if process_code == 0 and completed > failure and not timed_out:
+        status = "completed"
+    elif failure > progress or progress < 0 or (process_code == 0 and not timed_out):
+        status = "infrastructure-invalid"
+    else:
+        status = "task-failure"
+    return {"status": status, "exitCode": process_code, "timedOut": timed_out}
+
+
+def _oracle_disputed(oracle_review: Any) -> bool:
+    if oracle_review is not None:
+        if (
+            not isinstance(oracle_review, dict)
+            or not isinstance(oracle_review.get("status"), str)
+            or oracle_review.get("status") not in {"pending", "confirmed", "rejected"}
+            or not isinstance(oracle_review.get("reviewer"), str)
+            or not oracle_review["reviewer"].strip()
+            or not isinstance(oracle_review.get("evidence"), list)
+            or not oracle_review["evidence"]
+            or any(
+                not isinstance(item, str) or not item.strip()
+                for item in oracle_review["evidence"]
+            )
+        ):
+            raise ValueError(
+                "oracleReview requires status, independent reviewer and evidence references"
+            )
+    return oracle_review is not None and oracle_review["status"] != "rejected"
+
+
+def evaluation_verdict(
+    raw: dict[str, Any], execution: dict[str, Any], *, oracle_review: Any = None
+) -> dict[str, Any]:
+    """Keep raw evidence immutable; independent disputes only block conclusions."""
+    disputed = _oracle_disputed(oracle_review)
+    issues = list(raw["issues"])
+    if execution["status"] != "completed":
+        issues.append(f"execution status: {execution['status']}")
+    if disputed:
+        issues.append(
+            "independent oracle review blocks instruction-pruning conclusions"
+        )
+    eligible = raw["passed"] and execution["status"] == "completed" and not disputed
+    return {
+        **raw,
+        "rawVerdict": raw,
+        "execution": execution,
+        "oracleReview": oracle_review,
+        "issues": issues,
+        "passed": eligible,
+        "eligibleForPruning": eligible,
+    }
 
 
 def prepare_fixture(case: dict[str, Any], workspace: Path) -> Path:
@@ -599,9 +797,13 @@ def _live_case(
         prompt = _live_prompt(case)
         argv = _codex_argv(codex, workspace, schema_path, final_path)
         started = datetime.now().astimezone().isoformat(timespec="seconds")
+        timed_out = False
+        resource: dict[str, Any] | None = None
         try:
             process = _run(argv, workspace, input_text=prompt, timeout=timeout)
         except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            resource = getattr(exc, "resource", None)
             transcript = redact_text(_as_text(exc.stdout) + _as_text(exc.stderr))
             process_code = 124
             final: dict[str, Any] = {
@@ -612,6 +814,7 @@ def _live_case(
                 "verification": None,
             }
         else:
+            resource = getattr(process, "resource", None)
             transcript = redact_text(process.stdout + process.stderr)
             process_code = process.returncode
             try:
@@ -628,8 +831,13 @@ def _live_case(
         telemetry = telemetry_from_jsonl(transcript)
         telemetry["evidenceBytes"] = _record_bytes(workspace)
         telemetry.update(_changed_line_counts(workspace))
-        verdict = score_case(case, final, transcript, changed)
+        verdict = evaluation_verdict(
+            score_case(case, final, transcript, changed),
+            execution_status(process_code, transcript, timed_out=timed_out),
+            oracle_review=case.get("oracleReview"),
+        )
         verdict["telemetry"] = telemetry
+        verdict["resources"] = [resource] if resource else []
         if process_code != 0:
             verdict["issues"].append(f"codex exec returned {process_code}")
             verdict["passed"] = False
@@ -746,7 +954,9 @@ def run_live(args: argparse.Namespace) -> int:
     summary = {
         "version": args.version,
         "repetitions": args.repetitions,
-        "passed": all(verdict["passed"] for verdict in verdicts),
+        "passed": bool(verdicts) and all(verdict["passed"] for verdict in verdicts),
+        "eligibleForPruning": bool(verdicts)
+        and all(verdict["eligibleForPruning"] for verdict in verdicts),
         "telemetry": summarize_telemetry(verdicts),
         "verdicts": verdicts,
     }
